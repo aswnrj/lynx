@@ -46,6 +46,12 @@ def test_lookup_deepseek_coder_v2():
     assert "deepseek_v2_coder/quant_alpha1_beta1_optimized" in path
 
 
+def test_lookup_deepseek_v4_flash():
+    path = lynx.lookup("deepseek-ai/DeepSeek-V4-Flash")
+    assert path is not None
+    assert "deepseek_v4/quant_alpha1_beta1_optimized" in path
+
+
 def test_lookup_gpt_oss_120b():
     path = lynx.lookup("openai/gpt-oss-120b")
     assert path is not None
