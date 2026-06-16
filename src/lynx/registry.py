@@ -38,6 +38,8 @@ LYNX_MODEL_REGISTRY: dict[str, str] = {
     "mixtral-8x7b": "mixtral/quant_alpha0.7_beta1_optimized.json",
     # DeepSeek-Coder-V2 (160 experts × top-6, grouped routing)
     "deepseek-coder-v2": "deepseek_v2_coder/quant_alpha1_beta1_optimized.json",
+    # DeepSeek-V4-Flash (256 experts × top-6, sqrtsoftplus routing)
+    "deepseek-v4-flash": "deepseek_v4/quant_alpha1_beta1_optimized.json",
     # GPT-OSS-120B (128 experts × top-4)
     "gpt-oss-120b": "gpt_oss_120b/quant_alpha3_beta2_optimized.json",
     # Llama 4 (16 experts × top-1, sigmoid routing)

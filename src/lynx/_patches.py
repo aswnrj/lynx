@@ -102,6 +102,20 @@ def _patch_fused_moe() -> None:
                 custom_routing_function_sigmoid as _crf,
             )
             kwargs["enable_eplb"] = False
+        elif kwargs.get("scoring_func", "softmax") == "sqrtsoftplus":
+            # DeepSeek-V4. Hash-routed layers (hash_indices_table set) route
+            # deterministically by token id and need input_ids that a custom
+            # routing fn never receives — leave them on vllm's own router.
+            if kwargs.get("hash_indices_table") is not None:
+                return _orig_init(self, *args, **kwargs)
+            import functools
+            from lynx.routing import custom_routing_function_sqrtsoftplus
+            _crf = functools.partial(
+                custom_routing_function_sqrtsoftplus,
+                e_score_correction_bias=kwargs.get("e_score_correction_bias"),
+                routed_scaling_factor=kwargs.get("routed_scaling_factor", 1.0),
+            )
+            kwargs["enable_eplb"] = False
         else:
             from lynx.routing import custom_routing_function as _crf
 

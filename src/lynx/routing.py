@@ -2410,6 +2410,134 @@ def custom_routing_function_sigmoid(hidden_states: torch.Tensor,
     return (router_scores, router_indices.to(torch.int32))
 
 
+# DeepSeek-V4 sqrtsoftplus routing (pure-torch so it runs on CPU). V4's
+# FusedMoE uses scoring_func="sqrtsoftplus"; injecting a custom routing fn
+# makes CustomRoutingRouter win dispatch, so we reproduce the selection here.
+# Hash layers are never given this fn (see _patches.py).
+
+
+def _sqrtsoftplus_scores(gating_output: torch.Tensor) -> torch.Tensor:
+    # sqrt(softplus(logits)), fp32; matches vllm's fused_topk_bias.
+    return torch.nn.functional.softplus(gating_output.float()).sqrt()
+
+
+def _sqrtsoftplus_baseline_topk(
+    gating_output: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    e_score_correction_bias: Optional[torch.Tensor],
+    routed_scaling_factor: float,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    # Un-pruned V4 reference (== FusedTopKBiasRouter): bias affects selection,
+    # not the returned weights. Used for do-nothing / prefill / pre-profile.
+    scores = _sqrtsoftplus_scores(gating_output)
+    if e_score_correction_bias is not None:
+        scores_for_choice = scores + e_score_correction_bias.unsqueeze(0)
+    else:
+        scores_for_choice = scores
+    _, topk_ids = torch.topk(scores_for_choice, k=topk, dim=-1, sorted=False)
+    # weights gathered from unbiased scores
+    topk_weights = scores.gather(1, topk_ids)
+    if renormalize:
+        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+    if routed_scaling_factor != 1.0:
+        topk_weights = topk_weights * routed_scaling_factor
+    return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
+
+
+def custom_routing_function_sqrtsoftplus(
+    hidden_states: torch.Tensor,
+    gating_output: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    *,
+    e_score_correction_bias: Optional[torch.Tensor] = None,
+    routed_scaling_factor: float = 1.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    # Lynx routing for DeepSeek-V4 sqrtsoftplus. AffinityBinning applied in
+    # score space; alpha/beta from the active policy.
+    logit_store = LynxState.get_instance()
+    if logit_store is None:
+        return _sqrtsoftplus_baseline_topk(
+            gating_output, topk, renormalize,
+            e_score_correction_bias, routed_scaling_factor,
+        )
+
+    policy = logit_store.policy
+    if policy == "do-nothing":
+        return _sqrtsoftplus_baseline_topk(
+            gating_output, topk, renormalize,
+            e_score_correction_bias, routed_scaling_factor,
+        )
+
+    if logit_store.profile_complete and not logit_store.is_prefill:
+        if policy.startswith("quant_alpha") and policy.endswith("_optimized"):
+            alpha = logit_store.alpha
+            beta = logit_store.beta if logit_store.beta > 0 else alpha + 1
+            B, E = gating_output.size()
+            device = gating_output.device
+
+            scores = _sqrtsoftplus_scores(gating_output)
+            if e_score_correction_bias is not None:
+                scores_for_choice = scores + e_score_correction_bias.unsqueeze(0)
+            else:
+                scores_for_choice = scores
+
+            # pre-prune top-k sum, for the non-renormalize magnitude rescale
+            orig_ids = torch.topk(
+                scores_for_choice, k=topk, dim=-1, sorted=False
+            )[1]
+            orig_topk_scores_sum = scores.gather(1, orig_ids).sum(
+                dim=-1, keepdim=True
+            )
+
+            # AffinityBinning: bin by affinity to the per-token top-1 score
+            max_s, _ = torch.max(scores_for_choice, dim=1, keepdim=True)
+            q = torch.clamp(
+                torch.ceil(alpha * (scores_for_choice - max_s)), min=-beta
+            )
+
+            # batch-wide scoring: h = B**q plus each expert's competition score
+            h = torch.exp(q.to(torch.float32) * math.log(B))
+            common_expert_weight = (torch.sum(h, dim=0, keepdim=True) - h) / B
+            modified = (q + common_expert_weight).contiguous()
+            _, kept_ids = _fast_topk(modified, topk, dim=-1)
+
+            # prune to the batch-wide kept set on a COPY (don't mutate caller)
+            flat_ids = kept_ids.reshape(-1)
+            counts = torch.zeros(E, dtype=torch.int32, device=device)
+            counts.scatter_add_(
+                0,
+                flat_ids.to(torch.int64),
+                torch.ones_like(flat_ids, dtype=torch.int32),
+            )
+            keep_mask = counts > 0
+            ninf = torch.finfo(scores_for_choice.dtype).min
+            scores_for_choice = scores_for_choice.masked_fill(
+                (~keep_mask).unsqueeze(0), ninf
+            )
+
+            # re-run top-k over the kept set: still exactly `topk` per token
+            _, topk_ids = torch.topk(
+                scores_for_choice, k=topk, dim=-1, sorted=False
+            )
+            topk_weights = scores.gather(1, topk_ids)
+            final_sum = topk_weights.sum(dim=-1, keepdim=True)
+            if renormalize:
+                topk_weights = topk_weights / final_sum
+            else:
+                topk_weights = topk_weights * (orig_topk_scores_sum / final_sum)
+            if routed_scaling_factor != 1.0:
+                topk_weights = topk_weights * routed_scaling_factor
+            return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
+
+    # prefill / pre-profile / unrecognized policy -> baseline
+    return _sqrtsoftplus_baseline_topk(
+        gating_output, topk, renormalize,
+        e_score_correction_bias, routed_scaling_factor,
+    )
+
+
 def custom_routing_function(hidden_states: torch.Tensor,
                             gating_output: torch.Tensor,
                             topk: int,
